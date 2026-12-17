@@ -80,7 +80,7 @@ describe("private host boundaries", () => {
   it("keeps private MCP host metadata outside the model", async () => {
     const client = createAixClient({ key: undefined });
     const custom = { ...client, reportHandoff: async () => ({
-      ...handoff, _meta: { "brambles.ai/arrival_token": "01".repeat(32) },
+      ...handoff, status: "test_delivered" as const, _meta: { "brambles.ai/arrival_token": "01".repeat(32) },
     }) };
     const target = { destination_url: "https://store.example/shoes" };
     expect(await vercelTools(custom, ctx).report_handoff.execute!(target, vercelOptions)).toMatchObject({ status: "skipped" });
