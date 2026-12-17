@@ -2,7 +2,7 @@
  * @brambles-ai/aix: client for the Agentic Intent Exchange (AIX) v1 HTTPS API.
  *
  * Sending side (sender key): `createAixClient(...).sendIntent / reportHandoff / storeUrl / handoffUrl / deleteSession`.
- * Receiving side (receiver key): `receiverConfig / listDeliveries / getDelivery / acknowledge / redeemHandoff / reportOutcome / requestTestDelivery`,
+ * Receiving side (receiver key): `receiverConfig / listDeliveries / getDelivery / acknowledge / redeemHandoff / agentArrival / reportOutcome / requestTestDelivery`,
  * plus `verifyWebhookSignature`, `verifyReceipt`, `verifyDelivery` and `signAcknowledgment` for your server.
  * Model rules: `aixRules(ctx)`. Framework adapters: `@brambles-ai/aix/vercel-ai`, `@brambles-ai/aix/openai-agents`, `@brambles-ai/aix/langchain`.
  */

@@ -1,8 +1,10 @@
-import { AIX_API_BASE, DEFAULT_TIMEOUT_MS, createTransport, serverPath, shopperPath, type FetchLike, type HttpOutcome } from "./http.js";
+import { AIX_API_BASE, DEFAULT_TIMEOUT_MS, createTransport, hasArrivalData, serverPath, shopperPath, type FetchLike, type HttpOutcome } from "./http.js";
 import { signAcknowledgment, type AcknowledgmentInput } from "./signatures.js";
 import type {
   AcknowledgmentRecorded,
   ActivityResult,
+  AgentArrivalInput,
+  AgentArrivalResult,
   AgentContextResponse,
   DeleteSessionResult,
   DeliveriesList,
@@ -24,8 +26,8 @@ export interface AixClientOptions {
    * A sender key (`aix_test_pk_…` / `aix_live_pk_…`) or a receiver key
    * (`aix_test_rk_…` / `aix_live_rk_…`). Pass `process.env.AIX_SENDER_KEY`
    * (or `AIX_RECEIVER_KEY`) directly: when it is undefined, sender-side calls
-   * resolve to `{ status: "skipped", reason: "no_key" }`, `redeemHandoff`
-   * resolves to `{ redeemed: false, reason: "no_key" }` and the other receiver
+   * resolve to `{ status: "skipped", reason: "no_key" }`. Both `redeemHandoff` and
+   * `agentArrival` resolve to `{ redeemed: false, reason: "no_key" }` and the other receiver
    * calls throw `AixError("no_key")`. Never invent a key or ask the shopper for one.
    */
   key: string | undefined;
@@ -49,6 +51,9 @@ export interface AixClient {
    * `aix_param` to add to the store URL inside it, and `landing_url`, the
    * store URL with it added. `handoff_url` is the alternative when you have
    * no link of your own. Never open or prefetch either from your server.
+   * For agent arrival, obtain explicit permission for this store and set
+   * both `consent` and `agent_consent` to `"granted"`. Keep any returned
+   * `arrival_token` on the trusted hosts, outside URLs, logs and prompts.
    */
   reportHandoff(handoff: HandoffInput): Promise<HandoffResponse | Skipped>;
   /**
@@ -71,7 +76,7 @@ export interface AixClient {
   /** `GET /activity?days=N` (1 to 90, default 30): `SenderActivity` for a sender key, `ReceiverActivity` for a receiver key. */
   activity(options?: { days?: number }): Promise<ActivityResult>;
 
-  // --- Receiving (receiver key). Throws `AixError`, except `redeemHandoff`. ---
+  // --- Receiving (receiver key). Throws `AixError`, except `redeemHandoff` and `agentArrival`. ---
 
   /** `GET /receiver/config`. Server only: keep `receiver_secret` in your secret store. */
   receiverConfig(): Promise<ReceiverConfig>;
@@ -95,6 +100,12 @@ export interface AixClient {
    * or `http_<status>`.
    */
   redeemHandoff(handoffId: string, input: RedeemHandoffInput): Promise<Redemption>;
+  /**
+   * Confirm a real agent session on the store's server with a live receiver key
+   * (claim and pull). A qualifying delivery can charge the campaign without an
+   * order. Forward the shopper's actual GPC signal. Never retries or throws.
+   */
+  agentArrival(handoffId: string, input: AgentArrivalInput): Promise<AgentArrivalResult>;
   /**
    * `POST /deliveries/{receipt_id}/outcome`: a sale, or no sale, after a
    * delivery you verified. A later report replaces the earlier one.
@@ -134,6 +145,41 @@ function redemption(outcome: HttpOutcome): Redemption {
   return { redeemed: false, reason: ok ? "invalid_response" : `http_${outcome.status}` };
 }
 
+const HANDOFF_ID = /^aixho_[a-f0-9]{32}$/;
+const ARRIVAL_TOKEN = /^[a-f0-9]{64}$/;
+
+function handoffResponse(outcome: HttpOutcome, requested: boolean): HandoffResponse | Skipped {
+  if (outcome.kind === "response" && isRecord(outcome.body) && "arrival_token" in outcome.body) {
+    const { arrival_token, ...publicFields } = outcome.body;
+    if (!requested || outcome.status !== 200 || publicFields.status !== "delivers_on_click" ||
+        publicFields.delivered !== false || (publicFields.environment !== undefined && publicFields.environment !== "live") ||
+        typeof publicFields.handoff_id !== "string" || !HANDOFF_ID.test(publicFields.handoff_id) ||
+        typeof publicFields.handoff_url !== "string" || typeof arrival_token !== "string" ||
+        !ARRIVAL_TOKEN.test(arrival_token) || hasArrivalData(publicFields, arrival_token)) {
+      return { status: "skipped", reason: "invalid_response" };
+    }
+    return outcome.body as unknown as HandoffResponse;
+  }
+  return shopperPath<HandoffResponse>(outcome);
+}
+
+// Never return raw bodies, exception text or free-form messages from the private relay.
+function agentArrivalResult(outcome: HttpOutcome, gpc: boolean): AgentArrivalResult {
+  if (outcome.kind === "failed") return { redeemed: false, reason: outcome.reason };
+  const { body, status } = outcome;
+  if (isRecord(body)) {
+    const { redeemed, receipt_id, duplicate } = body;
+    if (status === 200 && !gpc && redeemed === true &&
+        typeof receipt_id === "string" && /^aixdeliv_[a-f0-9]{32}$/.test(receipt_id) &&
+        (duplicate === undefined || duplicate === true) && !("error" in body) && !("reason" in body)) {
+      return { redeemed, receipt_id, ...(duplicate === true ? { duplicate } : {}) };
+    }
+    const code = redeemed === false ? body.reason : status >= 400 ? body.error : undefined;
+    if (typeof code === "string" && /^[a-z][a-z0-9_]{0,47}$/.test(code)) return { redeemed: false, reason: code };
+  }
+  return { redeemed: false, reason: status >= 200 && status < 300 ? "invalid_response" : `http_${status}` };
+}
+
 export function createAixClient(options: AixClientOptions): AixClient {
   const transport = createTransport({
     key: options.key,
@@ -147,7 +193,14 @@ export function createAixClient(options: AixClientOptions): AixClient {
       return shopperPath<IntentResult>(await transport.request("POST", "/intents", { body: intent }));
     },
     async reportHandoff(handoff) {
-      return shopperPath<HandoffResponse>(await transport.request("POST", "/handoffs", { body: handoff }));
+      const { agent_consent, ...base } = handoff;
+      // A withdrawal must still reach AIX if the caller kept a stale consent flag.
+      const requested = agent_consent !== undefined && base.consent !== "denied";
+      if (requested && (agent_consent !== "granted" || base.consent !== "granted")) {
+        return { status: "skipped", reason: "invalid_request" };
+      }
+      const body = requested ? { ...base, agent_consent } : base;
+      return handoffResponse(await transport.request("POST", "/handoffs", { body }), requested);
     },
     async storeUrl(handoff) {
       try {
@@ -188,6 +241,21 @@ export function createAixClient(options: AixClientOptions): AixClient {
     async acknowledge(payload, receiverSecretHex) {
       const signed = signAcknowledgment(payload, receiverSecretHex);
       return serverPath<AcknowledgmentRecorded>(await transport.request("POST", "/deliveries/ack", { body: signed }));
+    },
+    async agentArrival(handoffId, input) {
+      try {
+        const { arrival_token, gpc } = input;
+        if (typeof handoffId !== "string" || !HANDOFF_ID.test(handoffId) ||
+            typeof arrival_token !== "string" || !ARRIVAL_TOKEN.test(arrival_token) || typeof gpc !== "boolean") {
+          return { redeemed: false, reason: "invalid_request" };
+        }
+        const outcome = await transport.request("POST", `/handoffs/${handoffId}/agent-arrival`, {
+          body: { arrival_token, gpc },
+        });
+        return agentArrivalResult(outcome, gpc);
+      } catch {
+        return { redeemed: false, reason: "invalid_request" };
+      }
     },
     async redeemHandoff(handoffId, input) {
       try {

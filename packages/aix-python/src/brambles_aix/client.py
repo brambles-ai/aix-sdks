@@ -3,7 +3,7 @@
 Sender-side methods (``send_intent``, ``report_handoff``, ``store_url``, ``handoff_url``,
 ``delete_session``) never raise: when the exchange does not answer, or answers without a
 ``status``, they return ``{"status": "skipped", "reason": ...}`` so AIX can never slow down or
-break the shopper's experience. ``redeem_handoff`` never raises either: a redemption must never
+break the shopper's experience. ``agent_arrival`` and ``redeem_handoff`` also never raise. A redemption must never
 hold up a checkout or a page, so a failure comes back as ``{"redeemed": False, "reason": ...}``.
 The other receiver methods and ``activity`` raise ``AixError``.
 
@@ -12,6 +12,7 @@ Each method has an async twin prefixed with ``a`` (``asend_intent``, ``areceiver
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from .signatures import sign_acknowledgment
 from .types import (
     AcknowledgmentRecorded,
     ActivityResult,
+    AgentArrivalResult,
     AgentContextResponse,
     DeleteSessionResult,
     DeliveriesList,
@@ -49,6 +51,11 @@ DEFAULT_TIMEOUT_SECONDS = 3.0
 IntentResponse = IntentAccepted | IntentNotStored | Skipped
 HandoffResponse = HandoffResult | HandoffNoIntent | Skipped
 
+_HANDOFF_ID = re.compile(r"aixho_[a-f0-9]{32}")
+_ARRIVAL_TOKEN = re.compile(r"[a-f0-9]{64}")
+_RECEIPT_ID = re.compile(r"aixdeliv_[a-f0-9]{32}")
+_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,47}")
+
 
 @dataclass
 class _Outcome:
@@ -58,12 +65,48 @@ class _Outcome:
     reason: str | None = None
 
 
-def _sender_path(outcome: _Outcome) -> Any:
+def _handoff_body(handoff: Mapping[str, Any]) -> dict[str, Any] | None:
+    body = dict(handoff)
+    if body.get("consent") == "denied":
+        # Never let an earlier opt-in prevent a withdrawal from reaching AIX.
+        body.pop("agent_consent", None)
+    elif "agent_consent" in body and (body["agent_consent"] != "granted" or body.get("consent") != "granted"):
+        return None
+    return body
+
+
+def _contains_arrival_token(data: Any, token: str | None = None) -> bool:
+    # A tracking hash in a store URL is legitimate. Detect a named field, a reflection of
+    # the actual token or a token-shaped diagnostic, including inside nested responses.
+    try:
+        text = json.dumps(data)
+        if isinstance(data, Mapping):
+            diagnostics = [data.get(k) for k in ("reason", "error", "issues", "message")]
+            if re.search(r"[a-f0-9]{64}", json.dumps(diagnostics), re.I):
+                return True
+    except (TypeError, ValueError, RecursionError):
+        return True
+    return bool((token and token in text) or re.search(r'"(?:_meta|(?:brambles\.ai/)?arrival_token)"\s*:|[?&]arrival_token=', text, re.I))
+
+
+def _sender_path(outcome: _Outcome, *, agent_consent: bool = False) -> Any:
     """Never raise. A JSON answer with a string ``status`` (202 accepted, 200 suppressed, 409
     no_active_intent, ...) is returned as is; everything else becomes ``skipped``."""
     if outcome.kind == "failed":
         return {"status": "skipped", "reason": outcome.reason}
     body = outcome.body
+    if isinstance(body, dict) and "arrival_token" in body:
+        public = body.copy()
+        token = public.pop("arrival_token")
+        if not (agent_consent and outcome.status == 200 and body.get("status") == "delivers_on_click"
+                and body.get("environment", "live") == "live" and body.get("delivered") is False
+                and isinstance(body.get("handoff_url"), str)
+                and isinstance(body.get("handoff_id"), str) and _HANDOFF_ID.fullmatch(body["handoff_id"])
+                and isinstance(token, str) and _ARRIVAL_TOKEN.fullmatch(token)
+                and not _contains_arrival_token(public, token)):
+            return {"status": "skipped", "reason": "invalid_response"}
+    elif _contains_arrival_token(body):
+        return {"status": "skipped", "reason": "invalid_response"}
     if isinstance(body, dict) and isinstance(body.get("status"), str) and body["status"] != "skipped":
         return body
     status = outcome.status or 0
@@ -97,9 +140,42 @@ def _server_path(outcome: _Outcome) -> Any:
         if body is None:
             raise AixError("invalid_response", "AIX answered without a JSON body", status=status)
         return body
+    if _contains_arrival_token(body):
+        raise AixError("invalid_response", "Unexpected AIX error response", status=status)
     code = body["error"] if isinstance(body, dict) and isinstance(body.get("error"), str) else f"http_{status}"
     retry_after = body.get("retry_after") if isinstance(body, dict) and isinstance(body.get("retry_after"), int) else None
     raise AixError(code, f"AIX answered {status} {code}", status=status, body=body, retry_after=retry_after)
+
+
+def _valid_arrival(handoff_id: str, token: str, gpc: bool) -> bool:
+    return (isinstance(gpc, bool) and isinstance(handoff_id, str) and bool(_HANDOFF_ID.fullmatch(handoff_id))
+            and isinstance(token, str) and bool(_ARRIVAL_TOKEN.fullmatch(token)))
+
+
+def _agent_arrival_result(outcome: _Outcome, gpc: bool) -> AgentArrivalResult:
+    """Return only the contracted fields. Never include a request, token or arbitrary error text."""
+    if outcome.kind == "failed":
+        return {"redeemed": False, "reason": outcome.reason or "network"}
+    status = outcome.status or 0
+    body = outcome.body if isinstance(outcome.body, dict) else {}
+    if status == 200 and body.get("redeemed") is True and not gpc:
+        receipt_id = body.get("receipt_id")
+        if (isinstance(receipt_id, str) and _RECEIPT_ID.fullmatch(receipt_id)
+                and "error" not in body and "reason" not in body):
+            if "duplicate" not in body:
+                return {"redeemed": True, "receipt_id": receipt_id}
+            if body["duplicate"] is True:
+                return {"redeemed": True, "receipt_id": receipt_id, "duplicate": True}
+    if body.get("redeemed") is False:
+        reason = body.get("reason")
+        if isinstance(reason, str) and _ERROR_CODE.fullmatch(reason):
+            return {"redeemed": False, "reason": reason}
+    if 200 <= status < 300:
+        return {"redeemed": False, "reason": "invalid_response"}
+    code = body.get("error")
+    if status < 400 or not isinstance(code, str) or not _ERROR_CODE.fullmatch(code):
+        code = f"http_{status}"
+    return {"redeemed": False, "reason": code}
 
 
 def _redemption(outcome: _Outcome) -> Redemption:
@@ -198,7 +274,7 @@ class AixClient:
     ``key`` is a sender key (``aix_test_pk_...`` / ``aix_live_pk_...``) or a receiver key
     (``aix_test_rk_...`` / ``aix_live_rk_...``). Pass ``os.environ.get("AIX_SENDER_KEY")``
     directly: when it is ``None`` sender-side calls return ``skipped`` with reason ``no_key``,
-    ``redeem_handoff`` returns ``{"redeemed": False, "reason": "no_key"}`` and the other receiver
+    ``redeem_handoff`` and ``agent_arrival`` return ``{"redeemed": False, "reason": "no_key"}`` and the other receiver
     calls raise ``AixError("no_key")``. Never invent a key or ask the shopper for one.
 
     ``transport`` (and ``async_transport``) exist for tests: pass an ``httpx.MockTransport``.
@@ -299,11 +375,21 @@ class AixClient:
         When a store would pay (``delivers_on_click``) the answer carries ``aix_param``
         (``aix=<handoff id>``): keep your own link and add it to the store URL inside it, before you
         wrap it; ``landing_url`` is the store URL with it added. ``handoff_url`` is the alternative
-        when you have no link of your own. Never open or prefetch either from your server."""
-        return _sender_path(self._request("POST", "/handoffs", json_body=dict(handoff)))
+        when you have no link of your own. Never open or prefetch either from your server.
+
+        Only after explicit permission to share with this store, send both ``consent`` and
+        ``agent_consent`` as ``"granted"``. Relay any ``arrival_token`` privately to that store's
+        authenticated server. Keep it out of URLs, logs, model inputs and checkout fields."""
+        body = _handoff_body(handoff)
+        if body is None:
+            return {"status": "skipped", "reason": "invalid_request"}
+        return _sender_path(self._request("POST", "/handoffs", json_body=body), agent_consent="agent_consent" in body)
 
     async def areport_handoff(self, handoff: HandoffInput | Mapping[str, Any]) -> HandoffResponse:
-        return _sender_path(await self._arequest("POST", "/handoffs", json_body=dict(handoff)))
+        body = _handoff_body(handoff)
+        if body is None:
+            return {"status": "skipped", "reason": "invalid_request"}
+        return _sender_path(await self._arequest("POST", "/handoffs", json_body=body), agent_consent="agent_consent" in body)
 
     def store_url(self, handoff: HandoffInput | Mapping[str, Any]) -> str:
         """Report the handoff and return the store URL to put inside your own link: ``landing_url``
@@ -373,6 +459,30 @@ class AixClient:
     async def aacknowledge(self, payload: Mapping[str, Any], receiver_secret_hex: str) -> AcknowledgmentRecorded:
         signed = sign_acknowledgment(payload, receiver_secret_hex)
         return _server_path(await self._arequest("POST", "/deliveries/ack", json_body=signed))
+
+    def agent_arrival(self, handoff_id: str, *, arrival_token: str, gpc: bool) -> AgentArrivalResult:
+        """Confirm a real, permitted agent session from the store's server. A qualifying campaign
+        pays on delivery even without an order. Forward Global Privacy Control explicitly, including
+        True for an opt-out. A refusal must never be bypassed. No automatic retries."""
+        if not _valid_arrival(handoff_id, arrival_token, gpc):
+            return {"redeemed": False, "reason": "invalid_request"}
+        try:
+            result = self._request("POST", f"/handoffs/{handoff_id}/agent-arrival",
+                                   json_body={"arrival_token": arrival_token, "gpc": gpc})
+            return _agent_arrival_result(result, gpc)
+        except Exception:
+            return {"redeemed": False, "reason": "network"}
+
+    async def aagent_arrival(self, handoff_id: str, *, arrival_token: str, gpc: bool) -> AgentArrivalResult:
+        """Async counterpart of ``agent_arrival``, with the same server-only privacy requirements."""
+        if not _valid_arrival(handoff_id, arrival_token, gpc):
+            return {"redeemed": False, "reason": "invalid_request"}
+        try:
+            result = await self._arequest("POST", f"/handoffs/{handoff_id}/agent-arrival",
+                                          json_body={"arrival_token": arrival_token, "gpc": gpc})
+            return _agent_arrival_result(result, gpc)
+        except Exception:
+            return {"redeemed": False, "reason": "network"}
 
     def redeem_handoff(
         self,

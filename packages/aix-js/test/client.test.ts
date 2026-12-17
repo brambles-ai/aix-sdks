@@ -3,6 +3,9 @@ import { createHmac } from "node:crypto";
 import { AixError, createAixClient, describeKey, resolveHandoffUrl, resolveStoreUrl, verifyAcknowledgmentSignature } from "../src/index.js";
 import type {
   AcknowledgmentRecorded,
+  AgentArrivalInput,
+  AgentArrivalResult,
+  HandoffInput,
   ActivityResult,
   DeliveriesList,
   DeliveryReference,
@@ -175,6 +178,52 @@ describe("reportHandoff, storeUrl and handoffUrl", () => {
     expect(result.quality_score).toBe(82);
   });
 
+  it("returns a private arrival token only for a valid, explicitly consented handoff", async () => {
+    const arrival_token = "df".repeat(32);
+    const { fetch, calls } = mockFetch(200, { ...deliversOnClick, arrival_token });
+    const client = createAixClient({ key: SENDER_KEY, fetch });
+    const input: HandoffInput = { ...handoff, agent_consent: "granted" };
+    const result = await client.reportHandoff(input);
+    if (result.status !== "delivers_on_click") throw new Error("expected an eligible handoff");
+    expect(result.arrival_token).toBe(arrival_token);
+    expect(calls[0]!.body).toEqual(input);
+    for (const bad of [{ consent: undefined }, { agent_consent: true }, { agent_consent: "denied" }]) {
+      expect(await client.reportHandoff({ ...input, ...bad } as HandoffInput))
+        .toEqual({ status: "skipped", reason: "invalid_request" });
+    }
+    expect(calls).toHaveLength(1);
+    const denied = { ...handoff, consent: "denied" as const };
+    expect(JSON.stringify(await client.reportHandoff(denied))).not.toContain(arrival_token);
+    expect(calls[1]!.body).toEqual(denied);
+    // A stale host flag can survive an opt-out in JavaScript. Still withdraw that session.
+    await client.reportHandoff({ ...input, consent: "denied" } as unknown as HandoffInput);
+    expect(calls[2]!.body).toEqual(denied);
+  });
+
+  it("preserves unrelated 64-hex URL hashes with and without a private token", async () => {
+    const landing_url = landingUrl + "&hash=" + "a1".repeat(32);
+    const arrival_token = "b2".repeat(32);
+    const plain = { ...deliversOnClick, landing_url, receiver_preview: { summary: "The product label says arrival_token" } };
+    const agent = { ...plain, arrival_token };
+    expect(await createAixClient({ key: SENDER_KEY, fetch: mockFetch(200, plain).fetch }).reportHandoff(handoff)).toEqual(plain);
+    const client = createAixClient({ key: SENDER_KEY, fetch: mockFetch(200, agent).fetch });
+    expect(await client.reportHandoff({ ...handoff, agent_consent: "granted" })).toEqual(agent);
+  });
+
+  it("keeps malformed or echoed tokens out of sender results and shopper URLs", async () => {
+    const token = "f".repeat(64);
+    const explicit = { ...handoff, agent_consent: "granted" as const };
+    for (const body of [{ ...deliversOnClick, arrival_token: "invalid" },
+      { ...deliversOnClick, arrival_token: token, landing_url: "https://store.example/" + token },
+      { ...deliversOnClick, arrival_token: token, environment: "test" }]) {
+      const client = createAixClient({ key: SENDER_KEY, fetch: mockFetch(200, body).fetch });
+      expect(await client.reportHandoff(explicit)).toMatchObject({ status: "skipped", reason: "invalid_response" });
+      expect(await client.storeUrl(explicit)).toBe(handoff.destination_url);
+    }
+    const client = createAixClient({ key: SENDER_KEY, fetch: mockFetch(400, { error: token, issues: [{ path: "token", message: token }] }).fetch });
+    expect(JSON.stringify(await client.reportHandoff(explicit))).not.toContain(token);
+  });
+
   it("returns a suppressed handoff with its typed reason", async () => {
     const body: HandoffResult = { status: "suppressed", reason: "sensitive_category", sensitive_class: "health", handoff_url: handoff.destination_url, delivered: false };
     const { fetch } = mockFetch(200, body);
@@ -280,6 +329,98 @@ describe("activity", () => {
     expect(result.deliveries.verified).toBe(2);
     expect(result.deliveries.first_verified_at).toBeNull();
     expect(result.spend).toEqual({ currency: "USD", test_mode_never_charges: true });
+  });
+});
+
+describe("agentArrival", () => {
+  const input: AgentArrivalInput = { arrival_token: "7e".repeat(32), gpc: false };
+  const issued = { redeemed: true, receipt_id: reference.receipt_id };
+
+  it("confirms a real session once and forwards either GPC value in the body only", async () => {
+    for (const gpc of [false, true]) {
+      const answer = gpc ? { redeemed: false, reason: "privacy_signal" } : issued;
+      const { fetch, calls } = mockFetch(200, answer);
+      const client = createAixClient({ key: RECEIVER_KEY, fetch: (url, init) => {
+        expect(init.redirect).toBe("error");
+        return fetch(url, init);
+      } });
+      const result: AgentArrivalResult = await client.agentArrival(HANDOFF_ID, { ...input, gpc });
+      if (result.redeemed) expect(result.receipt_id).toBe(reference.receipt_id);
+      expect(result).toEqual(answer);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ method: "POST", url: `https://aix.brambles.ai/api/aix/handoffs/${HANDOFF_ID}/agent-arrival`,
+        headers: { authorization: `Bearer ${RECEIVER_KEY}` }, body: { ...input, gpc } });
+      expect(JSON.stringify(calls[0]!.headers)).not.toContain(input.arrival_token);
+    }
+  });
+
+  it("accepts duplicate:true, preserves refusals, and never retries", async () => {
+    for (const [status, body] of [[200, { ...issued, duplicate: true }],
+      [200, { redeemed: false, reason: "not_redeemable" }], [404, { redeemed: false, reason: "unknown_handoff" }]] as const) {
+      const { fetch, calls } = mockFetch(status, body);
+      expect(await createAixClient({ key: RECEIVER_KEY, fetch }).agentArrival(HANDOFF_ID, input)).toEqual(body);
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it("rejects malformed requests without transmitting a token", async () => {
+    const { fetch, calls } = mockFetch(200, issued);
+    const client = createAixClient({ key: RECEIVER_KEY, fetch });
+    for (const id of ["bad", HANDOFF_ID + "/x", HANDOFF_ID.toUpperCase(), HANDOFF_ID + "\n"]) {
+      expect(await client.agentArrival(id, input)).toEqual({ redeemed: false, reason: "invalid_request" });
+    }
+    for (const bad of [{ gpc: "false" }, { gpc: undefined }, { gpc: 0 }, { arrival_token: "" },
+      { arrival_token: input.arrival_token.toUpperCase() }, { arrival_token: input.arrival_token + "\n" }]) {
+      expect(await client.agentArrival(HANDOFF_ID, { ...input, ...bad } as AgentArrivalInput))
+        .toEqual({ redeemed: false, reason: "invalid_request" });
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("returns only the receipt fields on success, even if extra metadata came back", async () => {
+    const fetch = mockFetch(200, { ...issued, other: { arrival_token: input.arrival_token } }).fetch;
+    const client = createAixClient({ key: RECEIVER_KEY, fetch });
+    expect(await client.agentArrival(HANDOFF_ID, input)).toEqual(issued);
+  });
+
+  it("fails closed on malformed and contradictory success responses", async () => {
+    for (const body of [null, { redeemed: true }, { ...issued, receipt_id: "bad" }, { ...issued, duplicate: false },
+      { ...issued, reason: "privacy_signal" }, { ...issued, redeemed: 1 }, { redeemed: false }, { redeemed: false, reason: "" }]) {
+      const client = createAixClient({ key: RECEIVER_KEY, fetch: mockFetch(200, body).fetch });
+      expect(await client.agentArrival(HANDOFF_ID, input)).toEqual({ redeemed: false, reason: "invalid_response" });
+    }
+    const client = createAixClient({ key: RECEIVER_KEY, fetch: mockFetch(200, issued).fetch });
+    expect(await client.agentArrival(HANDOFF_ID, { ...input, gpc: true })).toEqual({ redeemed: false, reason: "invalid_response" });
+  });
+
+  it("returns short API codes and does not retry a timeout", async () => {
+    for (const [status, error] of [[403, "insufficient_scope"], [429, "rate_limited"]] as const) {
+      const { fetch, calls } = mockFetch(status, { error, detail: input.arrival_token });
+      expect(await createAixClient({ key: RECEIVER_KEY, fetch }).agentArrival(HANDOFF_ID, input)).toEqual({ redeemed: false, reason: error });
+      expect(calls).toHaveLength(1);
+    }
+    let attempts = 0;
+    const fetch = hangingFetch();
+    const client = createAixClient({ key: RECEIVER_KEY, timeoutMs: 10, fetch: (url, init) => {
+      attempts++;
+      return fetch(url, init);
+    } });
+    expect(await client.agentArrival(HANDOFF_ID, input)).toEqual({ redeemed: false, reason: "timeout" });
+    expect(attempts).toBe(1);
+  });
+
+  it("does not echo the private token or accept a success on another HTTP status", async () => {
+    for (const status of [200, 302, 400, 429, 503]) {
+      const { fetch, calls } = mockFetch(status, status === 200 ? { redeemed: false, reason: input.arrival_token }
+        : { ...issued, error: "failed_" + input.arrival_token, arrival_token: input.arrival_token });
+      const result = await createAixClient({ key: RECEIVER_KEY, fetch }).agentArrival(HANDOFF_ID, input);
+      expect(result.redeemed).toBe(false);
+      expect(JSON.stringify(result)).not.toContain(input.arrival_token);
+      expect(calls).toHaveLength(1);
+    }
+    const client = createAixClient({ key: RECEIVER_KEY, fetch: async () => { throw new Error(input.arrival_token); } });
+    expect(await client.agentArrival(HANDOFF_ID, input)).toEqual({ redeemed: false, reason: "network" });
+    expect(await createAixClient({ key: undefined }).agentArrival(HANDOFF_ID, input)).toEqual({ redeemed: false, reason: "no_key" });
   });
 });
 

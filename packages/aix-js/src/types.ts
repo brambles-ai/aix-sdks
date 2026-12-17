@@ -152,16 +152,19 @@ export interface HandoffProduct {
   merchant?: string;
 }
 
-/** `HandoffInput` in the OpenAPI document. */
-export interface HandoffInput {
+interface HandoffFields {
   session_id: string;
   /** The store's own page URL (`https`, up to 2048 characters), even when you link through an affiliate or ad link. */
   destination_url: string;
-  /** `granted`: a store-link click by a shopper who was shown the sharing notice. `denied` withdraws the session. */
-  consent?: "granted" | "denied";
   product?: HandoffProduct;
   surface?: "chat" | "search" | "recommendation" | "other";
 }
+
+/** Request agent arrival only after explicit permission for this store. A denied handoff withdraws the session. */
+export type HandoffInput = HandoffFields & (
+  | { consent?: "granted" | "denied"; agent_consent?: never }
+  | { consent: "granted"; agent_consent: "granted" }
+);
 
 /**
  * `HandoffResult.status`, exactly the enum in the OpenAPI document.
@@ -185,6 +188,8 @@ export type HandoffStatus =
 
 /** 200 from `POST /handoffs`. Always includes `handoff_url`. */
 export interface HandoffResult {
+  /** Server only. Relay privately to the selected store, never in a URL, log or model prompt. */
+  arrival_token?: string;
   status: HandoffStatus;
   /** `aixho_` + 32 hex. Absent when `suppressed`. */
   handoff_id?: string;
@@ -569,6 +574,18 @@ export interface Redemption {
   reason?: string;
 }
 
+/** The store host must forward the actual Global Privacy Control value, including true. */
+export interface AgentArrivalInput {
+  /** Private token from the sending server. */
+  arrival_token: string;
+  gpc: boolean;
+}
+
+/** Confirmation of a live agent session. Fetch the exact receipt separately with getDelivery. */
+export type AgentArrivalResult =
+  | { redeemed: true; receipt_id: string; duplicate?: true }
+  | { redeemed: false; reason: string };
+
 /** Body of `POST /deliveries/{receipt_id}/outcome`. */
 export interface OutcomeInput {
   converted: boolean;
@@ -591,7 +608,7 @@ export interface OutcomeRecorded {
 /**
  * Returned by the sender-side methods instead of throwing, so AIX can never
  * block the shopper. `reason` is `no_key`, `no_fetch`, `timeout`, `network`,
- * `invalid_response` or `http_<status>` (with the exchange's `error` code when
+ * `invalid_request`, `invalid_response` or `http_<status>` (with the exchange's `error` code when
  * the body had one). A rejected request (`error: "invalid_request"`) lists each
  * wrong field in `issues`.
  */

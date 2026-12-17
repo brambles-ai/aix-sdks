@@ -45,7 +45,7 @@ export function createTransport(config: {
         authorization: `Bearer ${config.key}`,
         accept: "application/json",
       };
-      const init: RequestInit = { method, headers, signal: AbortSignal.timeout(config.timeoutMs) };
+      const init: RequestInit = { method, headers, redirect: "error", signal: AbortSignal.timeout(config.timeoutMs) };
       if (options.body !== undefined) {
         headers["content-type"] = "application/json";
         init.body = JSON.stringify(options.body);
@@ -75,6 +75,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Never expose a private relay field or an echo of the exact token elsewhere in a response.
+ * Unrelated 64-hex values (e.g. signed product URLs) are valid in normal results. */
+export function hasArrivalData(value: unknown, token?: string): boolean {
+  try {
+    const text = JSON.stringify(value) ?? "";
+    return /"(?:_meta|(?:brambles\.ai\/)?arrival_token)"\s*:|[?&]arrival_token=/i.test(text) ||
+      (token !== undefined && text.includes(token)) ||
+      (isRecord(value) && /[a-f0-9]{64}/i.test(
+        JSON.stringify([value.error, value.reason, value.issues, value.message]),
+      ));
+  } catch {
+    return true;
+  }
+}
+
 /** The fields a rejected request got wrong, as the exchange listed them. */
 function requestIssues(value: unknown): RequestIssue[] {
   if (!Array.isArray(value)) return [];
@@ -95,6 +110,7 @@ function requestIssues(value: unknown): RequestIssue[] {
 export function shopperPath<T extends { status: string }>(outcome: HttpOutcome): T | Skipped {
   if (outcome.kind === "failed") return { status: "skipped", reason: outcome.reason };
   const body = outcome.body;
+  if (hasArrivalData(body)) return { status: "skipped", reason: "invalid_response" };
   if (isRecord(body) && typeof body["status"] === "string" && body["status"] !== "skipped") {
     return body as T;
   }
@@ -120,6 +136,7 @@ export function serverPath<T>(outcome: HttpOutcome): T {
     if (body === null) throw new AixError("invalid_response", "AIX answered without a JSON body", { status: outcome.status });
     return body as T;
   }
+  if (hasArrivalData(body)) throw new AixError("invalid_response", "Unexpected AIX error response", { status: outcome.status });
   const code = isRecord(body) && typeof body["error"] === "string" ? body["error"] : `http_${outcome.status}`;
   const retryAfter = isRecord(body) && typeof body["retry_after"] === "number" ? body["retry_after"] : undefined;
   const extra: { status: number; body: unknown; retryAfter?: number } = { status: outcome.status, body };

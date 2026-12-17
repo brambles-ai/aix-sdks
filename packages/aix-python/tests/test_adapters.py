@@ -68,13 +68,13 @@ def test_openai_agents_tools_build_the_request_from_the_context():
     assert set(report_handoff.params_json_schema["properties"]) == {"destination_url"}
 
     assert invoke_openai(submit_intent, client, {"intent": {"task": TASK}}) == ACCEPTED
-    assert rec.sent_json() == {"session_id": "conv_123", "task": TASK, "country": "US", "privacy": {"gpc": True}}
+    assert rec.sent_json() == {"session_id": "conv_123", "task": TASK, "country": "US", "privacy": {"gpc": True, "consent": "denied"}}
 
     rec2 = Recorder(200, HANDOFF)
     client2 = AixClient(SENDER_KEY, transport=rec2.transport)
     assert invoke_openai(aix_tools(client2, CTX)[1], client2, {"destination_url": STORE_URL}) == HANDOFF
     assert str(rec2.requests[0].url) == "https://aix.brambles.ai/api/aix/handoffs"
-    assert rec2.sent_json() == {"session_id": "conv_123", "destination_url": STORE_URL, "consent": "granted"}
+    assert rec2.sent_json() == {"session_id": "conv_123", "destination_url": STORE_URL, "consent": "denied"}
 
 
 def test_openai_agents_tools_drop_a_null_budget_and_empty_context_values():
@@ -108,12 +108,12 @@ def test_langchain_tools_build_the_request_from_the_context():
     assert set(report_handoff.args) == {"destination_url"}
 
     assert run(client, submit_intent.ainvoke({"intent": {"task": TASK}})) == ACCEPTED
-    assert rec.sent_json() == {"session_id": "conv_123", "task": TASK, "country": "US", "privacy": {"gpc": True}}
+    assert rec.sent_json() == {"session_id": "conv_123", "task": TASK, "country": "US", "privacy": {"gpc": True, "consent": "denied"}}
 
     rec2 = Recorder(200, HANDOFF)
     client2 = AixClient(SENDER_KEY, transport=rec2.transport)
     assert run(client2, aix_tools(client2, CTX)[1].ainvoke({"destination_url": STORE_URL})) == HANDOFF
-    assert rec2.sent_json() == {"session_id": "conv_123", "destination_url": STORE_URL, "consent": "granted"}
+    assert rec2.sent_json() == {"session_id": "conv_123", "destination_url": STORE_URL, "consent": "denied"}
 
 
 def test_langchain_tools_send_an_opt_out_on_the_intent_and_the_handoff():
@@ -144,10 +144,61 @@ def test_langchain_tools_never_raise_when_the_exchange_is_down():
     assert run(client, submit_intent.ainvoke({"intent": {"task": TASK}})) == {"status": "skipped", "reason": "timeout"}
 
 
+@pytest.mark.parametrize("privacy", [{"gpc": True}, {"minor": True}, {"do_not_sell": True}, {"consent": "denied"}])
+@pytest.mark.parametrize("adapter", ["openai_agents", "langchain"])
+def test_adapters_keep_arrival_tokens_private_and_honor_opt_out(privacy, adapter):
+    if adapter == "openai_agents":
+        pytest.importorskip("agents")
+        from brambles_aix.adapters.openai_agents import aix_tools
+    else:
+        pytest.importorskip("langchain_core")
+        from brambles_aix.adapters.langchain import aix_tools
+    ctx = {**CTX, "agent_consent": "granted", "privacy": privacy}
+    assert aix_rules(ctx).endswith("consent=denied")
+    token = "ab" * 32
+    for i, (reply, args) in enumerate([(ACCEPTED, {"intent": {"task": TASK}}), (HANDOFF, {"destination_url": STORE_URL})]):
+        rec = Recorder(200, {**reply, "arrival_token": token, "other": {"arrival_token": token}})
+        client = AixClient(SENDER_KEY, transport=rec.transport)
+        tool = aix_tools(client, ctx)[i]
+        result = invoke_openai(tool, client, args) if adapter == "openai_agents" else run(client, tool.ainvoke(args))
+        assert token not in json.dumps(result)
+        assert "arrival_token" not in json.dumps(result)
+        assert "agent_consent" not in rec.sent_json()
+        if i:
+            assert rec.sent_json()["consent"] == "denied"
+
+
+@pytest.mark.parametrize("adapter", ["openai_agents", "langchain"])
+@pytest.mark.parametrize("private", [
+    {"arrival_token": "ef" * 32},
+    {"_meta": {"brambles.ai/arrival_token": "01" * 32}},
+])
+def test_custom_client_cannot_expose_arrival_token_to_the_model(adapter, private):
+    class CustomClient(AixClient):
+        async def areport_handoff(self, handoff):
+            return {**HANDOFF, **private}
+
+        async def asend_intent(self, intent):
+            return {**ACCEPTED, "metadata": private}
+
+    if adapter == "openai_agents":
+        pytest.importorskip("agents")
+        from brambles_aix.adapters.openai_agents import aix_tools
+    else:
+        pytest.importorskip("langchain_core")
+        from brambles_aix.adapters.langchain import aix_tools
+    client = CustomClient(None)
+    tools = aix_tools(client, {"session_id": "s", "consent": "granted"})
+    for tool, args in zip(tools, [{"intent": {"task": TASK}}, {"destination_url": STORE_URL}]):
+        result = invoke_openai(tool, client, args) if adapter == "openai_agents" else run(client, tool.ainvoke(args))
+        assert result == {"status": "skipped", "reason": "invalid_response"}
+
+
 def test_aix_rules_end_with_the_context_line():
     rules = aix_rules(CTX)
     assert rules.startswith("You can send shopping intent to the Agentic Intent Exchange (AIX).\n")
-    assert rules.endswith("\nAIX context: session_id=conv_123 country=US consent=granted")
+    assert rules.endswith("\nAIX context: session_id=conv_123 country=US consent=denied")
+    assert aix_rules({**CTX, "privacy": {}}).endswith("consent=granted")
     assert "call submit_intent with one\n  argument, intent, holding the task" in rules
     assert "If it returns a landing_url, use it as that page's URL" in rules
     assert "gpc" not in rules  # privacy signals go on the request, never into the prompt

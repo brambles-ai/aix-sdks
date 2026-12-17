@@ -1,7 +1,7 @@
 """brambles-aix: client SDK for the Agentic Intent Exchange (AIX) v1 HTTPS API.
 
 Sending side (sender key): ``AixClient(key).send_intent / report_handoff / store_url / handoff_url / delete_session``.
-Receiving side (receiver key): ``receiver_config / list_deliveries / get_delivery / acknowledge / redeem_handoff /
+Receiving side (receiver key): ``receiver_config / list_deliveries / get_delivery / acknowledge / agent_arrival / redeem_handoff /
 report_outcome / request_test_delivery``, plus ``verify_webhook_signature``, ``verify_receipt``, ``verify_delivery``
 and ``sign_acknowledgment`` for your server.
 Model rules: ``aix_rules(ctx)``. Framework adapters: ``brambles_aix.adapters.openai_agents`` and ``brambles_aix.adapters.langchain``.
