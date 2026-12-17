@@ -169,13 +169,17 @@ def test_adapters_keep_arrival_tokens_private_and_honor_opt_out(privacy, adapter
 
 
 @pytest.mark.parametrize("adapter", ["openai_agents", "langchain"])
-def test_custom_client_cannot_expose_arrival_token_to_the_model(adapter):
+@pytest.mark.parametrize("private", [
+    {"arrival_token": "ef" * 32},
+    {"_meta": {"brambles.ai/arrival_token": "01" * 32}},
+])
+def test_custom_client_cannot_expose_arrival_token_to_the_model(adapter, private):
     class CustomClient(AixClient):
         async def areport_handoff(self, handoff):
-            return {**HANDOFF, "arrival_token": "ef" * 32}
+            return {**HANDOFF, **private}
 
         async def asend_intent(self, intent):
-            return {**ACCEPTED, "metadata": {"arrival_token": "ef" * 32}}
+            return {**ACCEPTED, "metadata": private}
 
     if adapter == "openai_agents":
         pytest.importorskip("agents")

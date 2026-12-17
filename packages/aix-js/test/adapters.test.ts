@@ -51,6 +51,13 @@ describe("request bodies built from the conversation context", () => {
 });
 
 describe("private host boundaries", () => {
+  it("honors a denied privacy record even if the host has stale permission", () => {
+    const restricted = { ...ctx, privacy: { consent: "denied" as const } };
+    expect(toHandoff(restricted, handoff.landing_url).consent).toBe("denied");
+    expect(toIntent(restricted, task).privacy).toEqual({ consent: "denied" });
+    expect(aixRules(restricted)).toMatch(/consent=denied$/);
+  });
+
   it.each(["gpc", "do_not_sell", "minor"] as const)("honors %s over host consent", (flag) => {
     const restricted = { ...ctx, privacy: { [flag]: true } };
     expect(toHandoff(restricted, handoff.landing_url).consent).toBe("denied");
@@ -68,6 +75,15 @@ describe("private host boundaries", () => {
       ...response, status: "test_delivered" as const, receiver_preview: { nested: [{ arrival_token: "private" }] },
     }) };
     expect(await vercelTools(privateClient, ctx).report_handoff.execute!(target, vercelOptions)).toMatchObject({ status: "skipped" });
+  });
+
+  it("keeps private MCP host metadata outside the model", async () => {
+    const client = createAixClient({ key: undefined });
+    const custom = { ...client, reportHandoff: async () => ({
+      ...handoff, _meta: { "brambles.ai/arrival_token": "01".repeat(32) },
+    }) };
+    const target = { destination_url: "https://store.example/shoes" };
+    expect(await vercelTools(custom, ctx).report_handoff.execute!(target, vercelOptions)).toMatchObject({ status: "skipped" });
   });
 
   it("keeps agent permission and private tokens out of all three model adapters", async () => {

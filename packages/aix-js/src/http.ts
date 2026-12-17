@@ -80,7 +80,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function hasArrivalData(value: unknown, token?: string): boolean {
   try {
     const text = JSON.stringify(value) ?? "";
-    return /"arrival_token"\s*:|[?&]arrival_token=/i.test(text) ||
+    return /"(?:_meta|(?:brambles\.ai\/)?arrival_token)"\s*:|[?&]arrival_token=/i.test(text) ||
       (token !== undefined && text.includes(token)) ||
       (isRecord(value) && /[a-f0-9]{64}/i.test(
         JSON.stringify([value.error, value.reason, value.issues, value.message]),

@@ -86,7 +86,7 @@ def _contains_arrival_token(data: Any, token: str | None = None) -> bool:
                 return True
     except (TypeError, ValueError, RecursionError):
         return True
-    return bool((token and token in text) or re.search(r'"arrival_token"\s*:|[?&]arrival_token=', text, re.I))
+    return bool((token and token in text) or re.search(r'"(?:_meta|(?:brambles\.ai/)?arrival_token)"\s*:|[?&]arrival_token=', text, re.I))
 
 
 def _sender_path(outcome: _Outcome, *, agent_consent: bool = False) -> Any:

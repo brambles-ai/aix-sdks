@@ -13,13 +13,13 @@ export type AixContext = {
   /** `granted` when the shopper was shown your sharing notice; `denied` when they opted out. */
   consent?: "granted" | "denied";
   /** `gpc`: the request carries `Sec-GPC: 1`. */
-  privacy?: { gpc?: boolean; do_not_sell?: boolean; minor?: boolean };
+  privacy?: { gpc?: boolean; do_not_sell?: boolean; minor?: boolean; consent?: "denied" };
 };
 
 /** Shopper privacy signals override any earlier permission, including the model's context line. */
 export function handoffConsent(ctx: AixContext): AixContext["consent"] {
   const privacy = ctx.privacy;
-  return privacy?.gpc || privacy?.do_not_sell || privacy?.minor ? "denied" : ctx.consent;
+  return privacy?.consent === "denied" || privacy?.gpc || privacy?.do_not_sell || privacy?.minor ? "denied" : ctx.consent;
 }
 
 /** The rules for one conversation: your server fills the last line, never the model. */
