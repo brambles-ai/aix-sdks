@@ -102,7 +102,8 @@ describe("verifyReceipt", () => {
   it("rejects a tampered signature and a receipt signed by another key", async () => {
     const minted = await mintReceipt(issuer, { nowMs });
     const [h, p, s] = minted.jws.split(".") as [string, string, string];
-    const flipped = (s.at(-1) === "A" ? "B" : "A") + s.slice(1);
+    const flipped = (s[0] === "A" ? "B" : "A") + s.slice(1);
+    expect(flipped).not.toBe(s);
     const tampered = minted.receipt.replace(minted.jws, `${h}.${p}.${flipped}`);
     expect(await failure(verifyReceipt(tampered, base()))).toBe("invalid_receipt_signature");
     const other = await testIssuer(issuer.publicJwk.kid);
