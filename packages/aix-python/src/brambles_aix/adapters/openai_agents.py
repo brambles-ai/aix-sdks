@@ -23,7 +23,7 @@ from agents import function_tool
 
 from ..client import AixClient
 from ..types import AixContext
-from ._bodies import handoff_body, intent_body
+from ._bodies import handoff_body, intent_body, model_result
 
 if sys.version_info >= (3, 12):
     from typing import TypedDict
@@ -62,12 +62,12 @@ def aix_tools(client: AixClient, ctx: AixContext | Mapping[str, Any]) -> list[An
         what they want to buy, with intent: the task. Shopping requirements only, never personal data."""
         # A null budget is dropped: sent as null it would tell AIX the shopper removed their budget.
         task = {k: v for k, v in intent["task"].items() if v is not None}
-        return dict(await client.asend_intent(intent_body(ctx, task)))
+        return model_result(await client.asend_intent(intent_body(ctx, task)))
 
     @function_tool
     async def report_handoff(destination_url: str) -> dict:
         """Report that the shopper is being sent to a store or product page (the store's own URL).
         Use the returned landing_url as that page's URL, inside your affiliate link if you use one."""
-        return dict(await client.areport_handoff(handoff_body(ctx, destination_url)))
+        return model_result(await client.areport_handoff(handoff_body(ctx, destination_url)))
 
     return [submit_intent, report_handoff]

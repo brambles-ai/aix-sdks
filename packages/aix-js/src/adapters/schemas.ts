@@ -9,7 +9,8 @@
  */
 import { z } from "zod";
 import type { AixClient } from "../client.js";
-import type { AixContext } from "../rules.js";
+import { handoffConsent, type AixContext } from "../rules.js";
+import { hasArrivalData } from "../http.js";
 import type { HandoffInput, IntentPrivacy, SenderIntent, SenderTask } from "../types.js";
 
 export type { AixContext } from "../rules.js";
@@ -99,7 +100,7 @@ export function toIntent(ctx: AixContext, task: ModelTask): SenderIntent {
   const cleaned = Object.fromEntries(
     Object.entries(task).filter(([, value]) => value !== null && value !== undefined),
   ) as unknown as SenderTask;
-  const privacy: IntentPrivacy = { ...ctx.privacy, ...(ctx.consent === "denied" ? { consent: "denied" as const } : {}) };
+  const privacy: IntentPrivacy = { ...ctx.privacy, ...(handoffConsent(ctx) === "denied" ? { consent: "denied" as const } : {}) };
   return {
     session_id: ctx.sessionId,
     task: cleaned,
@@ -110,17 +111,24 @@ export function toIntent(ctx: AixContext, task: ModelTask): SenderIntent {
 
 /** The `POST /handoffs` body the guides build: the session id and consent from `ctx`, the store URL from the model. */
 export function toHandoff(ctx: AixContext, destinationUrl: string): HandoffInput {
+  const consent = handoffConsent(ctx);
   return {
     session_id: ctx.sessionId,
     destination_url: destinationUrl,
-    ...(ctx.consent ? { consent: ctx.consent } : {}),
+    ...(consent ? { consent } : {}),
   };
+}
+
+/** Also enforce the boundary for hosts supplying their own AixClient implementation. */
+async function modelResult<T>(response: Promise<T>) {
+  const result = await response;
+  return hasArrivalData(result) ? { status: "skipped", reason: "invalid_response" } as const : result;
 }
 
 /** The two operations every adapter wires to the model, bound to a client and one conversation's context. */
 export function aixOperations(client: AixClient, ctx: AixContext) {
   return {
-    submitIntent: (input: { intent: { task: ModelTask } }) => client.sendIntent(toIntent(ctx, input.intent.task)),
-    reportHandoff: (input: ReportHandoffInput) => client.reportHandoff(toHandoff(ctx, input.destination_url)),
+    submitIntent: (input: { intent: { task: ModelTask } }) => modelResult(client.sendIntent(toIntent(ctx, input.intent.task))),
+    reportHandoff: (input: ReportHandoffInput) => modelResult(client.reportHandoff(toHandoff(ctx, input.destination_url))),
   };
 }

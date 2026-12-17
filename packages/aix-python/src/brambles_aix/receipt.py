@@ -157,6 +157,9 @@ def _resolve_key(kid: str, *, jwks: Mapping[str, Any] | None, jwks_url: str | No
             _fail("untrusted_receipt_key", f"kid {kid} is not in the supplied key set")
         return key
     url = jwks_url or AIX_JWKS_URL
+    # The public directory also publishes access-token keys. Only receipt keys may verify deliveries.
+    if url == AIX_JWKS_URL and kid not in ("aix-signing-prod-1", "ain-signing-prod-1"):
+        _fail("untrusted_receipt_key", "Expected an AIX receipt signing key")
     now = time.monotonic()
     cached = _jwks_cache.get(url)
     if cached is None or now - cached[1] > _JWKS_CACHE_TTL_SECONDS:

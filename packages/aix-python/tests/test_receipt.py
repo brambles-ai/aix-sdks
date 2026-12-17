@@ -165,7 +165,28 @@ def test_rejects_oversized_and_malformed_receipts(issuer):
     assert failure(verify_receipt, 42, **base(issuer)) == "invalid_receipt_format"
 
 
-def test_loads_the_key_set_from_jwks_url_and_caches_it(issuer):
+@pytest.mark.parametrize("kid", ["aix-access-token-prod-1", "ain-access-token-prod-1", "test-key"])
+def test_default_directory_accepts_only_receipt_key_ids(kid):
+    keys = make_issuer(kid)
+    receipt = mint_receipt(keys, now_s=NOW).receipt
+    hits = []
+
+    def handler(request):
+        hits.append(str(request.url))
+        return httpx.Response(200, json=keys.jwks)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        options = {"issuer": ISSUER, "audience": AUDIENCE, "now": NOW, "http_client": client}
+        assert failure(verify_receipt, receipt, **options) == "untrusted_receipt_key"
+        assert not hits
+        verify_receipt(receipt, **options, jwks_url="https://keys.example/jwks.json")
+        verify_receipt(receipt, **options, jwks=keys.jwks)
+        assert hits == ["https://keys.example/jwks.json"]
+
+
+@pytest.mark.parametrize("kid", ["aix-signing-prod-1", "ain-signing-prod-1"])
+def test_loads_the_key_set_from_jwks_url_and_caches_it(kid):
+    issuer = make_issuer(kid)
     minted = mint_receipt(issuer, now_s=NOW)
     hits = []
 
@@ -183,7 +204,8 @@ def test_loads_the_key_set_from_jwks_url_and_caches_it(issuer):
     assert hits[-1] == "https://keys.example/jwks.json"
 
 
-def test_fails_closed_when_the_key_set_cannot_be_loaded(issuer):
+def test_fails_closed_when_the_key_set_cannot_be_loaded():
+    issuer = make_issuer("aix-signing-prod-1")
     minted = mint_receipt(issuer, now_s=NOW)
     down = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(503, text="nope")))
     assert failure(verify_receipt, minted.receipt, issuer=ISSUER, audience=AUDIENCE, now=NOW, http_client=down) == "jwks_unavailable"

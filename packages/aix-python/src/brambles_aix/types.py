@@ -130,6 +130,7 @@ class HandoffInput(TypedDict):
     session_id: str
     destination_url: str
     consent: NotRequired[Literal["granted", "denied"]]
+    agent_consent: NotRequired[Literal["granted"]]  # explicit permission for this store, requires consent="granted"
     product: NotRequired[HandoffProduct]
     surface: NotRequired[Literal["chat", "search", "recommendation", "other"]]
 
@@ -156,6 +157,7 @@ class HandoffResult(TypedDict):
     handoff_url: str
     delivered: bool
     handoff_id: NotRequired[str]  # absent when suppressed
+    arrival_token: NotRequired[str]  # private server-to-server relay only, never include in URLs or model input
     environment: NotRequired[Literal["live", "test"]]
     earnings_cents: NotRequired[int]  # 0 until delivery
     duplicate: NotRequired[bool]
@@ -483,6 +485,20 @@ class TestDeliveryResult(TypedDict):
     context_url: str  # GET /deliveries/{receipt_id}
 
 
+class AgentArrivalAccepted(TypedDict):
+    redeemed: Literal[True]
+    receipt_id: str
+    duplicate: NotRequired[Literal[True]]
+
+
+class AgentArrivalRefused(TypedDict):
+    redeemed: Literal[False]
+    reason: str
+
+
+AgentArrivalResult = AgentArrivalAccepted | AgentArrivalRefused
+
+
 class Redemption(TypedDict):
     """The answer of ``POST /handoffs/{handoff_id}/redeem``, and what ``redeem_handoff`` returns when
     the call fails. With ``redeemed: False`` the ``reason`` is the exchange's (``unknown_handoff``,
@@ -528,7 +544,7 @@ class RequestIssue(TypedDict):
 
 
 class Skipped(TypedDict):
-    """Returned by the sender-side methods instead of raising. ``reason`` is ``no_key``, ``timeout``,
+    """Returned by the sender-side methods instead of raising. ``reason`` is ``invalid_request``, ``no_key``, ``timeout``,
     ``network``, ``invalid_response`` or ``http_<status>`` (with the exchange's ``error`` when known).
     A rejected request (``error: "invalid_request"``) lists each wrong field in ``issues``."""
 

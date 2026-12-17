@@ -24,9 +24,10 @@ import type { DeliveryEnvelope, DeliveryReference, ShoppingContext } from "./typ
 
 /** The v1 credential type (`vct`): a stable trust identifier, not a connection address. */
 export const RECEIPT_VCT_V1 = "https://aix.brambles.ai/credentials/intent-receipt-v1";
-/** Where the issuer publishes its signing keys. Pin the issuer itself from `GET /receiver/config`. */
+/** Public verification keys. Pin the issuer itself from `GET /receiver/config`. */
 export const AIX_JWKS_URL = "https://aix.brambles.ai/.well-known/jwks.json";
 
+const RECEIPT_KEYS = new Set(["aix-signing-prod-1", "ain-signing-prod-1"]);
 const RECEIPT_ID = /^aixdeliv_[a-f0-9]{32}$/;
 /** Same limits as the exchange's verifier: 32 KiB receipts, a 24 h maximum lifetime. */
 const MAX_RECEIPT_CHARS = 32_768;
@@ -111,7 +112,7 @@ async function fetchJwks(url: string, fetchImpl: FetchLike | undefined, timeoutM
   if (!doFetch) fail("no_fetch", "No fetch implementation is available to load the JWKS");
   let response: Response;
   try {
-    response = await doFetch(url, { method: "GET", headers: { accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
+    response = await doFetch(url, { method: "GET", redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     return fail("jwks_unavailable", `Could not fetch ${url}: ${(error as Error)?.message ?? error}`);
   }
@@ -133,6 +134,11 @@ async function resolveKey(kid: string, options: VerifyReceiptOptions): Promise<J
     return findKey(options.jwks, kid) ?? fail("untrusted_receipt_key", `kid ${kid} is not in the supplied key set`);
   }
   const url = options.jwksUrl ?? AIX_JWKS_URL;
+  // The public JWKS also includes access-token keys. Locally pinned key sets
+  // and independently configured test endpoints have their own identifiers.
+  if (url === AIX_JWKS_URL && !RECEIPT_KEYS.has(kid)) {
+    fail("untrusted_receipt_key", "The key is not a published AIX receipt signing key");
+  }
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const now = Date.now();
   let cached = jwksCache.get(url);

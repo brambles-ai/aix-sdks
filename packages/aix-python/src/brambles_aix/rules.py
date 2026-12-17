@@ -13,12 +13,19 @@ from typing import Any
 from .types import AixContext
 
 
+def _effective_consent(ctx: AixContext | Mapping[str, Any]) -> str | None:
+    privacy = ctx.get("privacy") or {}
+    if privacy.get("consent") == "denied" or any(privacy.get(k) for k in ("gpc", "minor", "do_not_sell")):
+        return "denied"
+    return ctx.get("consent")
+
+
 def aix_rules(ctx: AixContext | Mapping[str, Any]) -> str:
     """The rules for one conversation. ``ctx`` holds ``session_id`` and, when known, ``country``
     and ``consent``; the text ends with the ``AIX context:`` line carrying those values."""
     session_id = ctx["session_id"]
     country = ctx.get("country")
-    consent = ctx.get("consent")
+    consent = _effective_consent(ctx)
     return f"""You can send shopping intent to the Agentic Intent Exchange (AIX).
 - After any user turn that states or changes what they want to buy, call submit_intent with one
   argument, intent, holding the task: a category, a one-line summary, the budget when they gave one,

@@ -35,6 +35,7 @@ ACCEPTED = {
 }
 HANDOFF = {"session_id": "conv_123", "destination_url": "https://store.example/products/wide-runner", "consent": "granted"}
 HANDOFF_ID = "aixho_2f9c0d0123456789abcdef0123456789"
+TOKEN = "ab" * 32
 DELIVERS = {
     "status": "delivers_on_click", "handoff_id": HANDOFF_ID, "handoff_url": f"https://aix.brambles.ai/h/{HANDOFF_ID}",
     "aix_param": f"aix={HANDOFF_ID}", "landing_url": f"https://store.example/products/wide-runner?aix={HANDOFF_ID}",
@@ -44,6 +45,135 @@ REFERENCE = {
     "receipt_id": "aixdeliv_0123456789abcdef0123456789abcdef", "member_id": "aixapp_49356ce196553f361f44:test",
     "receipt_sha256": "ab" * 32, "task_id": "task_c0ffee", "revision": 3, "expires_at": "2026-10-23T18:04:00.000Z",
 }
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_agent_handoff_requires_explicit_paired_consent(asynchronous):
+    rec = Recorder(200, {**DELIVERS, "arrival_token": TOKEN})
+    client = AixClient(SENDER_KEY, transport=rec.transport)
+
+    def send(body):
+        return asyncio.run(client.areport_handoff(body)) if asynchronous else client.report_handoff(body)
+
+    for consent in (None, "unknown"):
+        body = {**HANDOFF, "agent_consent": "granted", "consent": consent}
+        if consent is None:
+            del body["consent"]
+        assert send(body) == {"status": "skipped", "reason": "invalid_request"}
+    for value in ("denied", True, None):
+        assert send({**HANDOFF, "agent_consent": value})["reason"] == "invalid_request"
+    assert not rec.requests
+    authorized = {**HANDOFF, "agent_consent": "granted"}
+    assert send(authorized)["arrival_token"] == TOKEN
+    assert rec.sent_json() == authorized
+    withdrawal = {**HANDOFF, "consent": "denied"}
+    assert "arrival_token" not in send(withdrawal)
+    assert rec.sent_json(1) == withdrawal
+    assert "arrival_token" not in send({**withdrawal, "agent_consent": "granted"})
+    assert rec.sent_json(2) == withdrawal
+
+
+def test_tracking_hashes_and_product_descriptions_are_not_private_tokens():
+    landing = DELIVERS["landing_url"] + "&tracking=" + "cd" * 32
+    answer = {**DELIVERS, "landing_url": landing}
+    rec = Recorder(200, answer)
+    with AixClient(SENDER_KEY, transport=rec.transport) as client:
+        assert client.store_url(HANDOFF) == landing
+        rec.body = {**answer, "arrival_token": TOKEN}
+        assert client.report_handoff({**HANDOFF, "agent_consent": "granted"}) == rec.body
+        rec.body = {**answer, "status": "test_delivered", "receiver_preview": {"title": "arrival_token guide"}}
+        assert client.report_handoff(HANDOFF) == rec.body
+
+
+def test_error_never_exposes_an_unexpected_private_field():
+    rec = Recorder(400, {"error": "invalid_request", "nested": {"arrival_token": TOKEN}})
+    with AixClient(RECEIVER_KEY, transport=rec.transport) as client, pytest.raises(AixError) as err:
+        client.receiver_config()
+    assert err.value.code == "invalid_response"
+    assert err.value.body is None
+    assert TOKEN not in str(err.value)
+
+
+@pytest.mark.parametrize("body", [
+    {**DELIVERS, "arrival_token": "bad"},
+    {**DELIVERS, "arrival_token": TOKEN, "handoff_id": "bad"},
+    {**DELIVERS, "arrival_token": TOKEN, "environment": "test"},
+    {**DELIVERS, "arrival_token": TOKEN, "status": "suppressed"},
+    {**DELIVERS, "arrival_token": TOKEN, "landing_url": "https://store.example/?value=" + TOKEN},
+    {**DELIVERS, "landing_url": "https://store.example/?arrival_token=" + TOKEN},
+    {"error": "bad " + TOKEN},
+    {"error": "invalid_request", "issues": [{"path": "task", "message": '"unexpected" ' + TOKEN}]},
+])
+def test_handoff_drops_exposed_or_invalid_arrival_token(body):
+    rec = Recorder(200 if "status" in body else 400, body)
+    with AixClient(SENDER_KEY, transport=rec.transport) as client:
+        answer = client.report_handoff({**HANDOFF, "agent_consent": "granted"})
+        assert answer == {"status": "skipped", "reason": "invalid_response"}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_agent_arrival_forwards_gpc_and_requires_valid_wire_fields(asynchronous):
+    rec = Recorder(200, {"redeemed": True, "receipt_id": REFERENCE["receipt_id"], "duplicate": True})
+    client = AixClient(RECEIVER_KEY, transport=rec.transport)
+
+    def confirm(handoff_id=HANDOFF_ID, token=TOKEN, gpc=False):
+        if asynchronous:
+            return asyncio.run(client.aagent_arrival(handoff_id, arrival_token=token, gpc=gpc))
+        return client.agent_arrival(handoff_id, arrival_token=token, gpc=gpc)
+
+    for args in ({"handoff_id": "bad"}, {"handoff_id": HANDOFF_ID + "\n"}, {"token": TOKEN.upper()},
+                 {"token": TOKEN[:-1]}, {"token": None}, {"gpc": 0}, {"gpc": "false"}, {"gpc": None}):
+        assert confirm(**args) == {"redeemed": False, "reason": "invalid_request"}
+    assert not rec.requests
+    assert confirm() == {"redeemed": True, "receipt_id": REFERENCE["receipt_id"], "duplicate": True}
+    rec.body = {"redeemed": True, "receipt_id": REFERENCE["receipt_id"]}
+    assert confirm() == rec.body
+    rec.body["other"] = {"arrival_token": TOKEN}
+    assert confirm() == {"redeemed": True, "receipt_id": REFERENCE["receipt_id"]}
+    assert confirm(gpc=True) == {"redeemed": False, "reason": "invalid_response"}
+    assert len(rec.requests) == 4
+    for i, request in enumerate(rec.requests):
+        assert request.method == "POST"
+        assert str(request.url) == f"https://aix.brambles.ai/api/aix/handoffs/{HANDOFF_ID}/agent-arrival"
+        assert rec.sent_json(i) == {"arrival_token": TOKEN, "gpc": i == 3}
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"redeemed": 1}, {"redeemed": True}, {"redeemed": True, "receipt_id": "bad"},
+    {"redeemed": True, "receipt_id": REFERENCE["receipt_id"], "duplicate": False},
+    {"redeemed": True, "receipt_id": REFERENCE["receipt_id"], "duplicate": 1},
+    {"redeemed": True, "receipt_id": REFERENCE["receipt_id"], "reason": "privacy_signal"},
+    {"redeemed": False, "reason": TOKEN}, {"redeemed": False, "reason": "bad " + TOKEN},
+])
+def test_agent_arrival_rejects_malformed_response(body):
+    rec = Recorder(200, body)
+    with AixClient(RECEIVER_KEY, transport=rec.transport) as client:
+        result = client.agent_arrival(HANDOFF_ID, arrival_token=TOKEN, gpc=False)
+        assert result == {"redeemed": False, "reason": "invalid_response"}
+
+
+@pytest.mark.parametrize("status, body, reason", [
+    (200, {"redeemed": False, "reason": "privacy_signal"}, "privacy_signal"),
+    (404, {"redeemed": False, "reason": "unknown_handoff"}, "unknown_handoff"),
+    (400, {"error": "invalid_request", "arrival_token": TOKEN}, "invalid_request"),
+    (503, {"error": TOKEN}, "http_503"),
+    (307, {"redeemed": True, "receipt_id": REFERENCE["receipt_id"]}, "http_307"),
+    (0, None, "timeout"),
+])
+def test_agent_arrival_never_retries_redirects_or_echoes_private_data(status, body, reason):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if not status:
+            raise httpx.ReadTimeout(TOKEN, request=request)
+        return httpx.Response(status, json=body, headers={"location": "https://elsewhere.example/"})
+
+    with AixClient(RECEIVER_KEY, transport=httpx.MockTransport(handler)) as client:
+        result = client.agent_arrival(HANDOFF_ID, arrival_token=TOKEN, gpc=reason == "privacy_signal")
+        assert result == {"redeemed": False, "reason": reason}
+    assert len(requests) == 1
+    assert AixClient(None).agent_arrival(HANDOFF_ID, arrival_token=TOKEN, gpc=False)["reason"] == "no_key"
 
 
 def run(coro_fn, client):

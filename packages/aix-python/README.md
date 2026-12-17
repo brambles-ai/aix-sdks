@@ -10,13 +10,15 @@ it sends them to (the receiver). This library covers both sides:
 
 The library does nothing without a key. Create a sending or receiving agent in the
 [AIX console](https://www.brambles.ai/agentic-intent-exchange/connect) to get one. Sandbox keys
-are free: they never reach a real store, never earn and never spend.
+are free. Use synthetic data and keep test IDs private. A paired receiver can receive a test brief through its test webhook.
 
 ## Install
 
 ```bash
-pip install brambles-aix
+python -m pip install https://github.com/brambles-ai/aix-sdks/releases/download/v0.2.0/brambles_aix-0.2.0-py3-none-any.whl
 ```
+
+The GitHub wheel includes agent arrival. Version 0.1.1 on PyPI predates that method.
 
 Python 3.10 or later. It depends on `httpx` and `cryptography`. The framework adapters are optional extras:
 
@@ -78,6 +80,40 @@ return your original URL. When the exchange rejects a request, the result also c
 and, for `invalid_request`, the wrong fields in `issues`. Send only shopping requirements: never names, contact details,
 account or order numbers, or the conversation itself.
 
+## Agent arrival
+
+Use the 0.2.0 server client for a live agent session. Both participants must accept the December 16, 2026 terms and the store must start a campaign under them. A qualifying delivery charges that campaign and credits the sender once, even when the shopper never buys. No per-request approval is needed.
+
+The following snippets run on **two separate servers**. The host supplies the shopper’s current permission for the chosen store, the destination, the session and the actual Global Privacy Control signal. Only relay to the intended store’s authenticated integration. Keep the token out of model tools, browser links, logs, redirects and checkout metadata.
+
+On the sender’s server, after submitting the current task, use the full handoff method. `relay_privately` is your own authenticated transport.
+
+```python
+if shopper_authorized_this_store and not privacy_opt_out:
+    result = sender.report_handoff({
+        "session_id": session_id, "destination_url": store_url,
+        "consent": "granted", "agent_consent": "granted",
+    })
+    if result.get("arrival_token") and result.get("handoff_id"):
+        relay_privately(result["handoff_id"], result["arrival_token"])
+```
+
+On the receiving store’s server, confirm only when the shopper’s agent actually arrives. Forward the boolean `gpc` even when true.
+
+```python
+arrival = receiver.agent_arrival(handoff_id, arrival_token=token, gpc=gpc)
+if arrival["redeemed"]:
+    process_receipt_once(arrival["receipt_id"])  # your store’s delivery handler
+```
+
+For async clients use `await sender.areport_handoff(...)` and `await receiver.aagent_arrival(...)`.
+
+Use the receipt ID to look up the context or match the signed webhook. A duplicate refers to the same delivery. Process it once. A failed confirmation or timeout must never trigger an invented order, a new paid handoff or a privacy bypass. The SDK does not automatically retry an arrival. The [receiver guide](https://www.brambles.ai/agentic-intent-exchange/docs/receiving-agents#agent-arrivals) covers timing and recovery.
+
+The sandbox can exercise receipt verification with synthetic data. Agent arrival is production only. The default public key directory is restricted to AIX receipt signing IDs for verification. The original receipt stays private. An API lookup returns a view checked by AIX.
+
+If receipt lookup or acknowledgment returns HTTP 503, retry the same operation with backoff while it remains valid. Keep the original acknowledgment timestamp within its five-minute window. Investigate a 404 lookup or 409 acknowledgment before retrying.
+
 ## Receiver
 
 ```python
@@ -114,6 +150,8 @@ def aix_request(brief: str) -> str:
 def start_chat(receipt_id: str) -> None:
     """Load the brief into your agent's turn, then say so."""
     context = aix.get_delivery(receipt_id)   # reference, brief, shopping_context, activation, events
+    store_context_once(context)  # your durable storage, keyed by receipt_id
+    aix.acknowledge({"reference": context["reference"], "event": "verified"}, secret)
     run_agent(extra_prompt=aix_request(context["brief"]))   # yours
     aix.acknowledge(
         {"reference": context["reference"], "event": "applied", "application": "agent_context_loaded"},
@@ -141,6 +179,9 @@ def on_order_completed(handoff_id: str, order_id: str, total_cents: int) -> None
     result = aix.redeem_handoff(handoff_id, via="checkout", order_id=order_id)   # via="agent" for a conversation
     if result["redeemed"]:
         try:
+            context = aix.get_delivery(result["receipt_id"])
+            store_context_once(context)
+            aix.acknowledge({"reference": context["reference"], "event": "verified"}, secret)
             aix.report_outcome(result["receipt_id"], converted=True, order_value_cents=total_cents)
         except AixError:
             pass   # never let reporting fail the order
@@ -165,11 +206,11 @@ when the shopper left without buying.
 Without a webhook, pull instead. `list_deliveries()` lists recent deliveries, `get_delivery(receipt_id)`
 returns one, and `acknowledge(...)` records `verified` once you have stored it. To test, call
 `request_test_delivery()` with a sandbox key. A sandbox `redeem_handoff` also returns a free test
-delivery for any well-formed handoff id. It carries a sample brief, unless the id is a handoff your
+delivery for a well-formed ID with a complete claim such as `via="checkout", order_id="sandbox_order_1"`. It carries a sample brief, unless the id is a handoff your
 own sandbox sender reported (the same organization owns both, or the handoff is to your verified
 domain): then it carries that sender's brief, so you can test both sides together.
 
-All receiver calls except `redeem_handoff` raise `AixError` on failure. It carries `code`
+All receiver calls except `redeem_handoff` and `agent_arrival` raise `AixError` on failure. It carries `code`
 (the exchange's error code, or `timeout`, `network`, `no_key`), `status`, `body` and `retry_after`.
 
 ## Framework adapters
@@ -234,6 +275,7 @@ run the agent with its async entry point. Tool failures return a `skipped` resul
 | `list_deliveries(limit=None, since=None)` | receiver | `GET /deliveries` | raises `AixError` |
 | `get_delivery(receipt_id)` | receiver | `GET /deliveries/{receipt_id}` | raises `AixError` |
 | `acknowledge(payload, receiver_secret_hex)` | receiver | `POST /deliveries/ack` | raises `AixError` |
+| `agent_arrival(handoff_id, *, arrival_token, gpc)` | receiver | `POST /handoffs/{handoff_id}/agent-arrival` | `{"redeemed": False, "reason": ...}` |
 | `redeem_handoff(handoff_id, *, via, client_ip=None, user_agent=None, sec_fetch_mode=None, order_id=None, gpc=None)` | receiver | `POST /handoffs/{handoff_id}/redeem` | returns `{"redeemed": False, "reason": ...}` |
 | `report_outcome(receipt_id, *, converted, order_value_cents=None)` | receiver | `POST /deliveries/{receipt_id}/outcome` | raises `AixError` |
 | `request_test_delivery()` | receiver (sandbox) | `POST /test-deliveries` | raises `AixError` |

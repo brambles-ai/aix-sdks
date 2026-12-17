@@ -158,7 +158,23 @@ describe("verifyReceipt", () => {
     expect(await failure(verifyReceipt("a.b~", base()))).toBe("invalid_receipt_format");
   });
 
-  it("loads the key set from jwksUrl with the injected fetch and caches it", async () => {
+  it.each(["aix-access-token-prod-1", "ain-access-token-prod-1", "other"])("rejects %s at the public receipt endpoint", async (kid) => {
+    const signer = await testIssuer(kid);
+    const minted = await mintReceipt(signer, { nowMs });
+    const fetch: FetchLike = async () => Response.json(signer.jwks);
+    expect(await failure(verifyReceipt(minted.receipt, { issuer: ISSUER, audience: AUDIENCE, now: nowMs, fetch })))
+      .toBe("untrusted_receipt_key");
+  });
+
+  it("keeps custom key sets and custom JWKS endpoints usable", async () => {
+    const minted = await mintReceipt(issuer, { nowMs });
+    const fetch: FetchLike = async () => Response.json(issuer.jwks);
+    await verifyReceipt(minted.receipt, { issuer: ISSUER, audience: AUDIENCE, now: nowMs, fetch, jwksUrl: "https://keys.example/jwks.json" });
+    await verifyReceipt(minted.receipt, base());
+  });
+
+  it.each(["aix-signing-prod-1", "ain-signing-prod-1"])("loads and caches the published receipt key %s", async (kid) => {
+    issuer = await testIssuer(kid);
     const minted = await mintReceipt(issuer, { nowMs });
     let hits = 0;
     const fetch: FetchLike = async (url) => {
@@ -176,6 +192,7 @@ describe("verifyReceipt", () => {
   });
 
   it("fails closed when the key set cannot be loaded", async () => {
+    issuer = await testIssuer("aix-signing-prod-1");
     const minted = await mintReceipt(issuer, { nowMs });
     const down: FetchLike = async () => new Response("nope", { status: 503 });
     expect(await failure(verifyReceipt(minted.receipt, { issuer: ISSUER, audience: AUDIENCE, now: nowMs, fetch: down }))).toBe("jwks_unavailable");

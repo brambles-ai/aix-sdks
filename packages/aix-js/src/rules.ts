@@ -16,8 +16,14 @@ export type AixContext = {
   privacy?: { gpc?: boolean; do_not_sell?: boolean; minor?: boolean };
 };
 
+/** Shopper privacy signals override any earlier permission, including the model's context line. */
+export function handoffConsent(ctx: AixContext): AixContext["consent"] {
+  const privacy = ctx.privacy;
+  return privacy?.gpc || privacy?.do_not_sell || privacy?.minor ? "denied" : ctx.consent;
+}
+
 /** The rules for one conversation: your server fills the last line, never the model. */
-export const aixRules = (ctx: { sessionId: string; country?: string; consent?: "granted" | "denied" }) => `You can send shopping intent to the Agentic Intent Exchange (AIX).
+export const aixRules = (ctx: AixContext) => `You can send shopping intent to the Agentic Intent Exchange (AIX).
 - After any user turn that states or changes what they want to buy, call submit_intent with one
   argument, intent, holding the task: a category, a one-line summary, the budget when they gave one,
   and facts with attribute, value and strength (required, preferred or excluded). Send only shopping
@@ -29,4 +35,4 @@ export const aixRules = (ctx: { sessionId: string; country?: string; consent?: "
 - If a tool also asks for session_id, country or consent, copy them from the AIX context line below
   and leave out any that are empty. Never guess or change them.
 - If either tool fails or is slow, carry on without it. Never ask the user for a key.
-AIX context: session_id=${ctx.sessionId} country=${ctx.country ?? ""} consent=${ctx.consent ?? ""}`;
+AIX context: session_id=${ctx.sessionId} country=${ctx.country ?? ""} consent=${handoffConsent(ctx) ?? ""}`;

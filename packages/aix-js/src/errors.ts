@@ -2,7 +2,7 @@
  * Error raised by the receiver-side and account methods and by the verification
  * helpers. The sender-side methods (`sendIntent`, `reportHandoff`, `storeUrl`,
  * `handoffUrl`, `deleteSession`) never throw: they resolve to a `skipped` result.
- * `redeemHandoff` never throws either: it resolves to `{ redeemed: false, reason }`.
+ * `redeemHandoff` and `agentArrival` also resolve to `{ redeemed: false, reason }` on failure.
  *
  * `code` is the stable AIX error code when the exchange answered
  * (`unauthorized`, `invalid_request`, `rate_limited`, `ack_not_accepted`, …),

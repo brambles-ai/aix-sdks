@@ -50,6 +50,46 @@ describe("request bodies built from the conversation context", () => {
   });
 });
 
+describe("private host boundaries", () => {
+  it.each(["gpc", "do_not_sell", "minor"] as const)("honors %s over host consent", (flag) => {
+    const restricted = { ...ctx, privacy: { [flag]: true } };
+    expect(toHandoff(restricted, handoff.landing_url).consent).toBe("denied");
+    expect(toIntent(restricted, task).privacy).toMatchObject({ [flag]: true, consent: "denied" });
+    expect(aixRules(restricted)).toMatch(/consent=denied$/);
+  });
+
+  it("preserves a normal URL hash while withholding nested private host metadata", async () => {
+    const url = "https://store.example/shoes?id=" + "0".repeat(64);
+    const response = { ...handoff, landing_url: url };
+    const client = createAixClient({ key: SENDER_KEY, fetch: mockFetch(200, response).fetch });
+    const target = { destination_url: url };
+    expect(await vercelTools(client, ctx).report_handoff.execute!(target, vercelOptions)).toEqual(response);
+    const privateClient = { ...client, reportHandoff: async () => ({
+      ...response, status: "test_delivered" as const, receiver_preview: { nested: [{ arrival_token: "private" }] },
+    }) };
+    expect(await vercelTools(privateClient, ctx).report_handoff.execute!(target, vercelOptions)).toMatchObject({ status: "skipped" });
+  });
+
+  it("keeps agent permission and private tokens out of all three model adapters", async () => {
+    const token = "af".repeat(32);
+    const target = { destination_url: "https://store.example/shoes" };
+    const { fetch, calls } = mockFetch(200, { ...handoff, arrival_token: token, receiver_preview: { secret: token } });
+    const client = createAixClient({ key: SENDER_KEY, fetch });
+    const v = vercelTools(client, ctx);
+    const lc = langchainTools(client, ctx);
+    const oa = openAiTools(client, ctx);
+    const replies = await Promise.all([
+      v.report_handoff.execute!(target, vercelOptions), v.submit_intent.execute!(input, vercelOptions),
+      lc[1].invoke(target), lc[0].invoke(input),
+      oa[1].invoke(new RunContext(), JSON.stringify(target)), oa[0].invoke(new RunContext(), JSON.stringify(input)),
+    ]);
+    expect(JSON.stringify(replies)).not.toContain(token);
+    expect(JSON.stringify(replies)).not.toContain("arrival_token");
+    expect(JSON.stringify(calls)).not.toContain("agent_consent");
+    expect(JSON.stringify(calls)).not.toContain(token);
+  });
+});
+
 describe("@brambles-ai/aix/vercel-ai", () => {
   it("defines submit_intent and report_handoff with the guide's descriptions", () => {
     const tools = vercelTools(createAixClient({ key: SENDER_KEY, fetch: mockFetch(202, accepted).fetch }), ctx);

@@ -2,7 +2,7 @@
 
 The sender-side methods (``send_intent``, ``report_handoff``, ``store_url``,
 ``handoff_url``, ``delete_session``) never raise: they return a ``skipped`` result instead.
-``redeem_handoff`` never raises either: it returns ``{"redeemed": False, "reason": ...}``.
+``redeem_handoff`` and ``agent_arrival`` also return ``{"redeemed": False, "reason": ...}`` on failure.
 
 ``code`` is the stable AIX error code when the exchange answered (``unauthorized``,
 ``invalid_request``, ``rate_limited``, ``ack_not_accepted``, ...), or a local code
